@@ -10,6 +10,7 @@ struct ContentView: View {
     enum Mode: String, CaseIterable, Identifiable {
         case encode = "Encode"
         case decode = "Decode"
+        case chat = "Chat"
         case test = "Test"
 
         var id: String { rawValue }
@@ -28,6 +29,9 @@ struct ContentView: View {
     @State private var decodedPlaintext = ""
     @State private var decodeStatus = "Paste a fathom1 wire string and tap Decrypt."
     @State private var decodeIsError = false
+
+    @State private var draft = ""
+    @StateObject private var chat = PeerChat()
 
     @State private var testLines: [String] = []
     @State private var testing = false
@@ -51,6 +55,8 @@ struct ContentView: View {
                     encodeSection
                 case .decode:
                     decodeSection
+                case .chat:
+                    chatSection
                 case .test:
                     testSection
                 }
@@ -105,7 +111,7 @@ struct ContentView: View {
             Text("Plaintext")
         } footer: {
             Text(encodeStatus)
-                .foregroundStyle(encodeIsError ? .red : .secondary)
+                .foregroundStyle(encodeIsError ? Color.red : Color.secondary)
         }
 
         Section {
@@ -184,7 +190,7 @@ struct ContentView: View {
             Text("Wire string")
         } footer: {
             Text(decodeStatus)
-                .foregroundStyle(decodeIsError ? .red : .secondary)
+                .foregroundStyle(decodeIsError ? Color.red : Color.secondary)
         }
 
         Section {
@@ -207,6 +213,74 @@ struct ContentView: View {
             Text("Decoded message")
         } footer: {
             Text("The tag is checked before anything is shown. A wrong passphrase or an edited wire string is refused.")
+        }
+    }
+
+    // MARK: - Chat
+
+    @ViewBuilder
+    private var chatSection: some View {
+        Section {
+            if chat.nearby.isEmpty {
+                Text("No peers nearby. Put both phones on the same Wi-Fi or within Bluetooth range.")
+                    .foregroundStyle(.tertiary)
+            }
+            ForEach(chat.nearby, id: \.self) { name in
+                HStack {
+                    Text(name)
+                    Spacer()
+                    Button("Invite") {
+                        chat.invite(name)
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+        } header: {
+            Text("Nearby")
+        } footer: {
+            Text(chat.status)
+        }
+
+        if !chat.connected.isEmpty {
+            Section {
+                ForEach(chat.connected) { peer in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(peer.name)
+                        Text(peer.safetyCode ?? "Exchanging keys…")
+                            .font(.system(.footnote, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } header: {
+                Text("Connected")
+            } footer: {
+                Text("Read the safety code out loud and check both phones show the same one. If they differ, the connection is not private.")
+            }
+        }
+
+        if !chat.messages.isEmpty {
+            Section {
+                ForEach(chat.messages.indices, id: \.self) { index in
+                    messageRow(chat.messages[index])
+                }
+            } header: {
+                Text("Messages")
+            }
+        }
+
+        Section {
+            HStack {
+                TextField("Message", text: $draft)
+                    .textInputAutocapitalization(.sentences)
+                Button("Send") {
+                    chat.send(draft)
+                    draft = ""
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(draft.isEmpty || chat.connected.isEmpty)
+            }
+        } footer: {
+            Text("Messages go straight to connected peers, encrypted with FATHOM-256 under a key only the two phones hold. Nothing is sent to a server.")
         }
     }
 
@@ -239,6 +313,22 @@ struct ContentView: View {
     }
 
     // MARK: - Actions
+
+    private func messageRow(_ message: PeerMessage) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(message.text)
+            Text(caption(for: message))
+                .font(.caption)
+                .foregroundStyle(message.verified ? Color.secondary : Color.red)
+        }
+    }
+
+    private func caption(for message: PeerMessage) -> String {
+        if message.incoming {
+            return "\(message.name) · \(message.verified ? "tag verified" : "NOT VERIFIED")"
+        }
+        return "You · encrypted for every connected peer"
+    }
 
     private func keyBytes() throws -> [UInt8] {
         guard !passphrase.utf8.isEmpty else {
