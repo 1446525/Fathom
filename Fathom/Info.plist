@@ -19,13 +19,6 @@
 		<integer>1</integer>
 		<integer>2</integer>
 	</array>
-	<key>NSLocalNetworkUsageDescription</key>
-	<string>Fathom finds and chats with peers on this network. Messages stay on the two devices, end to end encrypted.</string>
-	<key>NSBonjourServices</key>
-	<array>
-		<string>_fathom-p2p._tcp</string>
-		<string>_fathom-p2p._udp</string>
-	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations~ipad</key>

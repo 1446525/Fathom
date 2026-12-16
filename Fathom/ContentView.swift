@@ -31,6 +31,7 @@ struct ContentView: View {
     @State private var decodeIsError = false
 
     @State private var draft = ""
+    @State private var roomCode = ""
     @StateObject private var chat = PeerChat()
 
     @State private var testLines: [String] = []
@@ -221,24 +222,24 @@ struct ContentView: View {
     @ViewBuilder
     private var chatSection: some View {
         Section {
-            if chat.nearby.isEmpty {
-                Text("No peers nearby. Put both phones on the same Wi-Fi or within Bluetooth range.")
-                    .foregroundStyle(.tertiary)
-            }
-            ForEach(chat.nearby, id: \.self) { name in
-                HStack {
-                    Text(name)
-                    Spacer()
-                    Button("Invite") {
-                        chat.invite(name)
-                    }
-                    .buttonStyle(.bordered)
+            TextField("Room code", text: $roomCode)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button(chat.isJoined ? "Leave" : "Join room") {
+                if chat.isJoined {
+                    chat.leaveRoom()
+                } else {
+                    chat.join(room: roomCode)
                 }
             }
-        } header: {
-            Text("Nearby")
-        } footer: {
+            .buttonStyle(.borderedProminent)
             Text(chat.status)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        } header: {
+            Text("Room")
+        } footer: {
+            Text("Both phones type the same room code. It works on any network: Wi-Fi, 5G, 4G or LTE. Only a hash of the code reaches the relay, and messages leave the phone sealed.")
         }
 
         if !chat.connected.isEmpty {
@@ -280,7 +281,7 @@ struct ContentView: View {
                 .disabled(draft.isEmpty || chat.connected.isEmpty)
             }
         } footer: {
-            Text("Messages go straight to connected peers, encrypted with FATHOM-256 under a key only the two phones hold. Nothing is sent to a server.")
+            Text("Messages are sealed with FATHOM-256 under a key only the two phones hold, then relayed as ciphertext. The relay cannot read them.")
         }
     }
 

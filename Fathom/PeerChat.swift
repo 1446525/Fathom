@@ -2,19 +2,22 @@
 //  PeerChat.swift
 //  Fathom
 //
-//  End-to-end encrypted chat between nearby devices.
+//  End-to-end encrypted chat over the internet.
 //
-//  Transport is MultipeerConnectivity (Wi-Fi and Bluetooth, no server).
+//  Transport is a relay: a room code is hashed, and the hash becomes a topic
+//  on ntfy.sh. Peers publish small JSON envelopes there and read them back
+//  over a server-sent-event stream. The relay only ever sees ciphertext.
+//
 //  Each launch makes a fresh X25519 key pair. Peers swap public keys, derive
-//  a shared key with HKDF-SHA256, and every message is encrypted under that
-//  key with FATHOM-256. The safety code is a short fingerprint of both
-//  public keys that the two people read to each other out loud.
+//  a shared key with HKDF-SHA256 salted with the room, and every message is
+//  encrypted under that key with FATHOM-256. The safety code is a short
+//  fingerprint of both public keys: read it out loud and check it matches on
+//  both phones before trusting the chat.
 //
 
 import Foundation
 import Combine
 import CryptoKit
-import MultipeerConnectivity
 
 struct ConnectedPeer: Identifiable, Equatable {
     let name: String
@@ -31,75 +34,213 @@ struct PeerMessage: Identifiable {
     let verified: Bool
 }
 
-final class PeerChat: NSObject, ObservableObject {
-    static let serviceType = "fathom-p2p"
+final class PeerChat: ObservableObject {
+    static let relayBase = URL(string: "https://ntfy.sh")!
+    static let keyInfo = Data("FATHOM-256 P2P v1".utf8)
 
-    @Published private(set) var nearby: [String] = []
+    @Published private(set) var isJoined = false
     @Published private(set) var connected: [ConnectedPeer] = []
     @Published private(set) var messages: [PeerMessage] = []
-    @Published private(set) var status = "Looking for peers on this network…"
+    @Published private(set) var status = "Enter a room code to start."
 
-    private let myPeerID = MCPeerID(displayName: "Fathom-" + String(UUID().uuidString.prefix(4)))
+    private let myName = "Fathom-" + String(UUID().uuidString.prefix(4))
+    private let relayID = String(UUID().uuidString.prefix(8)).lowercased()
     private let identity = Curve25519.KeyAgreement.PrivateKey()
-    private let session: MCSession
-    private let advertiser: MCNearbyServiceAdvertiser
-    private let browser: MCNearbyServiceBrowser
-    private var discoveredPeers: [String: MCPeerID] = [:]
     private var symmetricKeys: [String: SymmetricKey] = [:]
-
-    override init() {
-        session = MCSession(peer: myPeerID, securityIdentity: nil, encryptionPreference: .required)
-        advertiser = MCNearbyServiceAdvertiser(peer: myPeerID, discoveryInfo: nil, serviceType: Self.serviceType)
-        browser = MCNearbyServiceBrowser(peer: myPeerID, serviceType: Self.serviceType)
-        super.init()
-        session.delegate = self
-        advertiser.delegate = self
-        browser.delegate = self
-        advertiser.startAdvertisingPeer()
-        browser.startBrowsingForPeers()
-    }
+    private var relayNames: [String: String] = [:]
+    private var relayReplied: Set<String> = []
+    private var seenMessageIDs: Set<String> = []
+    private var relayTopic: String?
+    private var roomSalt: Data?
+    private var relayTask: Task<Void, Never>?
 
     deinit {
-        advertiser.stopAdvertisingPeer()
-        browser.stopBrowsingForPeers()
-        session.disconnect()
+        relayTask?.cancel()
     }
 
-    // MARK: - Actions
+    // MARK: - Room
 
-    func invite(_ name: String) {
-        guard let peer = discoveredPeers[name] else { return }
-        status = "Invited \(name)."
-        browser.invitePeer(peer, to: session, withContext: nil, timeout: 30)
+    func join(room code: String) {
+        let cleaned = code
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !cleaned.isEmpty else {
+            status = "Enter a room code first."
+            return
+        }
+
+        leaveRoom()
+
+        let salt = Data(SHA256.hash(data: Data(("FATHOM-ROOM-v1:" + cleaned).utf8)))
+        roomSalt = salt
+        relayTopic = "fathom-" + salt.prefix(8).map { String(format: "%02x", $0) }.joined()
+        seenMessageIDs = []
+        relayReplied = []
+        relayNames = [:]
+
+        DispatchQueue.main.async {
+            self.isJoined = true
+            self.status = "In the room. Waiting for the other phone…"
+        }
+
+        relayTask = Task { [weak self] in
+            guard let self else { return }
+            await self.publishHello(re: false)
+            while !Task.isCancelled {
+                await self.streamOnce()
+                if Task.isCancelled { break }
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+        }
     }
+
+    func leaveRoom() {
+        relayTask?.cancel()
+        relayTask = nil
+        relayTopic = nil
+        roomSalt = nil
+        relayNames = [:]
+        relayReplied = []
+        DispatchQueue.main.async {
+            self.isJoined = false
+            self.connected.removeAll()
+            self.symmetricKeys.removeAll()
+            self.status = "Left the room."
+        }
+    }
+
+    // MARK: - Sending
 
     func send(_ text: String) {
         let bytes = Array(text.utf8)
-        let targets = session.connectedPeers.filter { symmetricKeys[$0.displayName] != nil }
-        guard !targets.isEmpty else {
-            status = "Waiting for the key exchange to finish."
+        let peers = relayNames
+        guard !peers.isEmpty else {
+            status = "Waiting for the other phone to join."
             return
         }
 
         var sent = false
-        for peer in targets {
-            guard let key = keyBytes(for: peer.displayName) else { continue }
+        for (id, name) in peers {
+            guard let key = keyBytes(for: name) else { continue }
             let wire = FathomCipher.encryptToWire(key: key, nonce: FathomCipher.randomNonce(), plaintext: bytes)
-            let envelope: [String: Any] = ["type": "msg", "wire": wire]
-            guard let data = try? JSONSerialization.data(withJSONObject: envelope) else { continue }
-            do {
-                try session.send(data, toPeers: [peer], with: .reliable)
-                sent = true
-            } catch {
-                status = "Could not send to \(peer.displayName): \(error.localizedDescription)"
-            }
+            let payload: [String: Any] = ["type": "msg", "from": relayID, "to": id, "wire": wire]
+            sent = true
+            Task { await self.publish(payload) }
         }
 
-        guard sent else { return }
-        messages.append(PeerMessage(text: text, name: myPeerID.displayName, incoming: false, verified: true))
+        guard sent else {
+            status = "Waiting for the key exchange to finish."
+            return
+        }
+        messages.append(PeerMessage(text: text, name: myName, incoming: false, verified: true))
     }
 
-    // MARK: - Key handling
+    // MARK: - Relay transport
+
+    private func publish(_ payload: [String: Any]) async {
+        guard let topic = relayTopic,
+              let body = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        var request = URLRequest(url: Self.relayBase.appendingPathComponent(topic))
+        request.httpMethod = "POST"
+        request.httpBody = body
+        _ = try? await URLSession.shared.data(for: request)
+    }
+
+    private func publishHello(re: Bool) async {
+        let hello: [String: Any] = [
+            "type": "hello",
+            "from": relayID,
+            "name": myName,
+            "key": identity.publicKey.rawRepresentation.base64EncodedString(),
+            "re": re
+        ]
+        await publish(hello)
+    }
+
+    private func streamOnce() async {
+        guard let topic = relayTopic else { return }
+        var components = URLComponents(
+            url: Self.relayBase.appendingPathComponent(topic).appendingPathComponent("sse"),
+            resolvingAgainstBaseURL: false
+        )
+        let since = Int(Date().timeIntervalSince1970) - 600
+        components?.queryItems = [URLQueryItem(name: "since", value: String(since))]
+        guard let url = components?.url else { return }
+
+        do {
+            let (bytes, _) = try await URLSession.shared.bytes(from: url)
+            for try await line in bytes.lines {
+                guard line.hasPrefix("data:") else { continue }
+                let json = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                guard let data = json.data(using: .utf8),
+                      let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                if let event = object["event"] as? String, event != "message" { continue }
+                if let id = object["id"] as? String {
+                    if seenMessageIDs.contains(id) { continue }
+                    seenMessageIDs.insert(id)
+                }
+                guard let body = object["message"] as? String,
+                      let payloadData = body.data(using: .utf8),
+                      let payload = try? JSONSerialization.jsonObject(with: payloadData) as? [String: Any] else { continue }
+                await handleRelay(payload)
+            }
+        } catch {
+            // Connection dropped or the phone went offline: try again next loop.
+        }
+    }
+
+    private func handleRelay(_ payload: [String: Any]) async {
+        guard let type = payload["type"] as? String,
+              let from = payload["from"] as? String,
+              from != relayID else { return }
+
+        switch type {
+        case "hello":
+            guard let keyText = payload["key"] as? String else { return }
+            let name = payload["name"] as? String ?? from
+            relayNames[from] = name
+            _ = adoptKey(name: name, rawKey: keyText, salt: roomSalt ?? Data())
+            let re = payload["re"] as? Bool ?? false
+            if !re && !relayReplied.contains(from) {
+                relayReplied.insert(from)
+                await publishHello(re: true)
+            }
+
+        case "msg":
+            guard payload["to"] as? String == relayID,
+                  let wire = payload["wire"] as? String,
+                  let name = relayNames[from] else { return }
+            deliver(wire: wire, from: name)
+
+        default:
+            break
+        }
+    }
+
+    // MARK: - Keys
+
+    private func adoptKey(name: String, rawKey: String, salt: Data) -> Bool {
+        guard let raw = Data(base64Encoded: rawKey),
+              let publicKey = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: raw),
+              let shared = try? identity.sharedSecretFromKeyAgreement(with: publicKey) else { return false }
+        let key = shared.hkdfDerivedSymmetricKey(
+            using: SHA256.self,
+            salt: salt,
+            sharedInfo: Self.keyInfo,
+            outputByteCount: 32
+        )
+        let code = Self.safetyCode(identity.publicKey.rawRepresentation, publicKey.rawRepresentation)
+        DispatchQueue.main.async {
+            self.symmetricKeys[name] = key
+            if let index = self.connected.firstIndex(where: { $0.name == name }) {
+                self.connected[index].safetyCode = code
+            } else {
+                self.connected.append(ConnectedPeer(name: name, safetyCode: code))
+            }
+            self.status = "Connected to \(name). Compare the safety code out loud."
+        }
+        return true
+    }
 
     private func keyBytes(for name: String) -> [UInt8]? {
         guard let key = symmetricKeys[name] else { return nil }
@@ -117,161 +258,22 @@ final class PeerChat: NSObject, ObservableObject {
         return digest.prefix(4).map { String(format: "%02x", $0) }.joined()
     }
 
-    private func sendHello(to peers: [MCPeerID]?) {
-        let targets = peers ?? session.connectedPeers
-        guard !targets.isEmpty else { return }
-        let hello: [String: Any] = [
-            "type": "hello",
-            "name": myPeerID.displayName,
-            "key": identity.publicKey.rawRepresentation.base64EncodedString()
-        ]
-        guard let data = try? JSONSerialization.data(withJSONObject: hello) else { return }
-        try? session.send(data, toPeers: targets, with: .reliable)
-    }
+    // MARK: - Receiving
 
-    private func handle(_ data: Data, from name: String) {
-        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let type = object["type"] as? String else { return }
-
-        switch type {
-        case "hello":
-            guard let keyText = object["key"] as? String,
-                  let raw = Data(base64Encoded: keyText),
-                  let publicKey = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: raw) else { return }
-            do {
-                let shared = try identity.sharedSecretFromKeyAgreement(with: publicKey)
-                let key = shared.hkdfDerivedSymmetricKey(
-                    using: SHA256.self,
-                    salt: Data(Self.serviceType.utf8),
-                    sharedInfo: Data("FATHOM-256 P2P v1".utf8),
-                    outputByteCount: 32
-                )
-                let code = Self.safetyCode(identity.publicKey.rawRepresentation, publicKey.rawRepresentation)
-                DispatchQueue.main.async {
-                    self.symmetricKeys[name] = key
-                    if let index = self.connected.firstIndex(where: { $0.name == name }) {
-                        self.connected[index].safetyCode = code
-                    } else {
-                        self.connected.append(ConnectedPeer(name: name, safetyCode: code))
-                    }
-                    self.status = "Connected to \(name)."
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self.status = "Key exchange with \(name) failed."
-                }
-            }
-
-        case "msg":
-            guard let wire = object["wire"] as? String else { return }
-            var plaintext: String?
-            if let key = keyBytes(for: name),
-               let parsed = try? FathomCipher.parseWire(wire),
-               let bytes = try? FathomCipher.decrypt(key: key, nonce: parsed.nonce, tag: parsed.tag, ciphertext: parsed.ciphertext) {
-                plaintext = String(decoding: bytes, as: UTF8.self)
-            }
-            DispatchQueue.main.async {
-                if let plaintext {
-                    self.messages.append(PeerMessage(text: plaintext, name: name, incoming: true, verified: true))
-                } else {
-                    self.messages.append(PeerMessage(text: "A message from \(name) could not be verified.",
-                                                     name: name, incoming: true, verified: false))
-                }
-            }
-
-        default:
-            break
+    private func deliver(wire: String, from name: String) {
+        var plaintext: String?
+        if let key = keyBytes(for: name),
+           let parsed = try? FathomCipher.parseWire(wire),
+           let bytes = try? FathomCipher.decrypt(key: key, nonce: parsed.nonce, tag: parsed.tag, ciphertext: parsed.ciphertext) {
+            plaintext = String(decoding: bytes, as: UTF8.self)
         }
-    }
-}
-
-// MARK: - MCSessionDelegate
-
-extension PeerChat: MCSessionDelegate {
-    func session(_ session: MCSession, peer peerID: MCPeerID, didChange state: MCSessionState) {
-        let name = peerID.displayName
-        switch state {
-        case .connected:
-            DispatchQueue.main.async {
-                if !self.connected.contains(where: { $0.name == name }) {
-                    self.connected.append(ConnectedPeer(name: name, safetyCode: nil))
-                }
-                self.nearby.removeAll { $0 == name }
-                self.status = "Connected to \(name). Exchanging keys…"
-            }
-            sendHello(to: [peerID])
-
-        case .notConnected:
-            DispatchQueue.main.async {
-                self.connected.removeAll { $0.name == name }
-                self.symmetricKeys[name] = nil
-                if self.connected.isEmpty {
-                    self.status = "Looking for peers on this network…"
-                } else {
-                    self.status = "\(name) left."
-                }
-            }
-
-        case .connecting:
-            DispatchQueue.main.async {
-                self.status = "Connecting to \(name)…"
-            }
-
-        @unknown default:
-            break
-        }
-    }
-
-    func session(_ session: MCSession, didReceive data: Data, fromPeer peerID: MCPeerID) {
-        handle(data, from: peerID.displayName)
-    }
-
-    func session(_ session: MCSession, didReceive stream: InputStream, withName streamName: String, fromPeer peerID: MCPeerID) {}
-
-    func session(_ session: MCSession, didStartReceivingResourceWithName resourceName: String, fromPeer peerID: MCPeerID, with progress: Progress) {}
-
-    func session(_ session: MCSession, didFinishReceivingResourceWithName resourceName: String, fromPeer peerID: MCPeerID, at localURL: URL?, withError error: Error?) {}
-}
-
-// MARK: - Discovery
-
-extension PeerChat: MCNearbyServiceBrowserDelegate {
-    func browser(_ browser: MCNearbyServiceBrowser, foundPeer peerID: MCPeerID, withDiscoveryInfo info: [String: String]?) {
-        let name = peerID.displayName
         DispatchQueue.main.async {
-            self.discoveredPeers[name] = peerID
-            if !self.nearby.contains(name) && !self.connected.contains(where: { $0.name == name }) {
-                self.nearby.append(name)
+            if let plaintext {
+                self.messages.append(PeerMessage(text: plaintext, name: name, incoming: true, verified: true))
+            } else {
+                self.messages.append(PeerMessage(text: "A message from \(name) could not be verified.",
+                                                 name: name, incoming: true, verified: false))
             }
-        }
-    }
-
-    func browser(_ browser: MCNearbyServiceBrowser, lostPeer peerID: MCPeerID) {
-        let name = peerID.displayName
-        DispatchQueue.main.async {
-            self.discoveredPeers[name] = nil
-            self.nearby.removeAll { $0 == name }
-        }
-    }
-
-    func browser(_ browser: MCNearbyServiceBrowser, didNotStartBrowsingForPeers error: Error) {
-        DispatchQueue.main.async {
-            self.status = "Could not look for peers: \(error.localizedDescription)"
-        }
-    }
-}
-
-extension PeerChat: MCNearbyServiceAdvertiserDelegate {
-    func advertiser(_ advertiser: MCNearbyServiceAdvertiser,
-                    didReceiveInvitationFromPeer peerID: MCPeerID,
-                    withContext context: Data?,
-                    invitationHandler: @escaping (Bool, MCSession?) -> Void) {
-        invitationHandler(true, session)
-    }
-
-    func advertiser(_ advertiser: MCNearbyServiceAdvertiser, didNotStartAdvertisingPeer error: Error) {
-        DispatchQueue.main.async {
-            self.status = "Could not advertise: \(error.localizedDescription)"
         }
     }
 }
