@@ -5,6 +5,9 @@ on:
     branches: [main, master]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: macos-26
@@ -44,3 +47,13 @@ jobs:
           name: Fathom-unsigned-ipa
           path: Fathom-unsigned.ipa
           if-no-files-found: error
+
+      - name: Publish to Releases
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v1.0.${{ github.run_number }}
+        run: |
+          gh release create "$TAG" Fathom-unsigned.ipa \
+            --title "Fathom $TAG" \
+            --notes "Unsigned FATHOM-256 iOS app, built from ${{ github.sha }}. Sideload with AltStore or Sideloadly; it is not signed for the App Store or direct install."
