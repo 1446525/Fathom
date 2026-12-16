@@ -32,6 +32,7 @@ enum FathomCipher {
     static let blockSize = 32
     static let nonceSize = 16
     static let tagSize = 16
+    static let wirePrefix = "fathom1"
 
     // MARK: - Partitions of the 4x8 byte grid
 
@@ -270,6 +271,39 @@ enum FathomCipher {
         return out
     }
 
+    // MARK: - Wire string
+
+    /// One pasteable line: fathom1:nonce:tag:ciphertext, all hex.
+    static func wire(nonce: [UInt8], tag: [UInt8], ciphertext: [UInt8]) -> String {
+        "\(wirePrefix):\(hex(nonce)):\(hex(tag)):\(hex(ciphertext))"
+    }
+
+    static func parseWire(_ text: String) throws -> (nonce: [UInt8], tag: [UInt8], ciphertext: [UInt8]) {
+        let parts = text
+            .filter { !$0.isWhitespace }
+            .split(separator: ":", omittingEmptySubsequences: false)
+            .map(String.init)
+        guard parts.count == 4, parts[0].lowercased() == wirePrefix else {
+            throw FathomError.message("Not a FATHOM-256 wire string. Expected fathom1:nonce:tag:ciphertext.")
+        }
+        let nonce = try unhex(parts[1])
+        let tag = try unhex(parts[2])
+        let ciphertext = try unhex(parts[3])
+        guard nonce.count == nonceSize else {
+            throw FathomError.message("Nonce must be 16 bytes (32 hex characters).")
+        }
+        guard tag.count == tagSize else {
+            throw FathomError.message("Tag must be 16 bytes (32 hex characters).")
+        }
+        return (nonce, tag, ciphertext)
+    }
+
+    /// Convenience: encrypt and return the pasteable wire string.
+    static func encryptToWire(key: [UInt8], nonce: [UInt8], plaintext: [UInt8]) -> String {
+        let result = encrypt(key: key, nonce: nonce, plaintext: plaintext)
+        return wire(nonce: nonce, tag: result.tag, ciphertext: result.ciphertext)
+    }
+
     // MARK: - Helpers
 
     /// A passphrase of 32 bytes or more is used as a raw key; anything shorter
@@ -414,6 +448,18 @@ enum FathomCipher {
         }
         lines.append(String(format: "Avalanche, 1 key bit: mean %.1f / 128, min %d, max %d",
                             Double(sumK) / 128.0, minK, maxK))
+
+        let key = (0..<32).map { _ in UInt8.random(in: 0...255) }
+        let nonce = randomNonce()
+        let pt = Array("wire round trip".utf8)
+        let line = encryptToWire(key: key, nonce: nonce, plaintext: pt)
+        do {
+            let parsed = try parseWire(line)
+            let back = try decrypt(key: key, nonce: parsed.nonce, tag: parsed.tag, ciphertext: parsed.ciphertext)
+            lines.append("Wire string round trip: \(back == pt ? "ok" : "FAILED")")
+        } catch {
+            lines.append("Wire string round trip: FAILED")
+        }
 
         return lines
     }
