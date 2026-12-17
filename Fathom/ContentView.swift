@@ -16,6 +16,7 @@ struct ContentView: View {
         var id: String { rawValue }
     }
 
+    @State private var isRevealed = false
     @State private var mode: Mode = .encode
     @State private var passphrase = "correct horse battery staple"
     @State private var showPassphrase = false
@@ -38,6 +39,22 @@ struct ContentView: View {
     @State private var testing = false
 
     var body: some View {
+        Group {
+            if isRevealed {
+                secureInterface
+                    .transition(.opacity)
+            } else {
+                CalculatorView {
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        isRevealed = true
+                    }
+                }
+                .transition(.opacity)
+            }
+        }
+    }
+
+    private var secureInterface: some View {
         NavigationStack {
             Form {
                 Section {
